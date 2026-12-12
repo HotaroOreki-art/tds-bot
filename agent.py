@@ -443,6 +443,13 @@ async def on_message(event):
     if "/join" in low and "administrator" in low:
         await create_p2_group()
         return
+    if "confirmed" in low and "/3" in low:
+        if "3/3" in low:
+            await follow_group_instruction("/open split-marks")
+        return
+    if "mark you'll take" in low or "mark you’ll take" in low:
+        note_click(text, "waiting for all three members to agree the split")
+        return
     if event.message.file:
         size = getattr(event.message.file, "size", 0) or 0
         if size > 20000000:
