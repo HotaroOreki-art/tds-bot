@@ -362,26 +362,51 @@ def choose_button(labels, text):
     return None
 
 
+def note_click(question, reply):
+    import bot
+
+    bot.append_log(
+        {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "chat_id": 0,
+            "question": question[:300],
+            "reply": reply[:300],
+            "source": "tdsiitmbot",
+        }
+    )
+
+
 async def press_buttons(message):
     choice = choose_button(button_labels(message), message.raw_text or "")
     if not choice:
         return False
     key = (getattr(message, "chat_id", None), message.id, choice)
     if key in clicked_buttons:
-        return False
+        return True
     clicked_buttons.add(key)
-    await message.click(text=choice)
+    try:
+        await message.click(text=choice)
+    except Exception as error:
+        clicked_buttons.discard(key)
+        note_click(message.raw_text or "", "click failed %s: %s" % (choice, error))
+        return False
+    note_click(message.raw_text or "", "clicked " + choice)
     return True
 
 
 async def press_existing_buttons():
     if client is None:
         return
+    seen = []
     async for message in client.iter_messages(COURSE_BOT, limit=20):
         if message.out:
             continue
+        labels = button_labels(message)
+        if labels:
+            seen.append(labels)
         if await press_buttons(message):
             return
+    note_click("startup", "no game button in " + json.dumps(seen[:6]))
 
 
 async def on_message(event):
@@ -396,10 +421,10 @@ async def on_message(event):
         return
     if not event.is_private:
         watched_groups.add(event.chat_id)
-    if button_labels(event.message):
+    text = event.raw_text or ""
+    if choose_button(button_labels(event.message), text):
         await press_buttons(event.message)
         return
-    text = event.raw_text or ""
     if event.message.file:
         size = getattr(event.message.file, "size", 0) or 0
         if size > 20000000:
