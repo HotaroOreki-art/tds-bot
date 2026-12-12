@@ -338,6 +338,8 @@ def should_answer(text):
 
 
 clicked_buttons = set()
+clicked_labels = {}
+group_commands_sent = set()
 
 
 def button_labels(message):
@@ -350,6 +352,11 @@ def button_labels(message):
 
 
 def choose_button(labels, text):
+    low_text = (text or "").lower()
+    if "not registered" in low_text:
+        for label in labels:
+            if "form a group" in label.lower():
+                return label
     opens = [label for label in labels if label.lower().startswith("open ")]
     for label in opens:
         if "split" in label.lower():
@@ -381,9 +388,10 @@ async def press_buttons(message):
     if not choice:
         return False
     key = (getattr(message, "chat_id", None), message.id, choice)
-    if key in clicked_buttons:
+    if key in clicked_buttons or time.time() - clicked_labels.get(choice.lower(), 0) < 600:
         return True
     clicked_buttons.add(key)
+    clicked_labels[choice.lower()] = time.time()
     try:
         await message.click(text=choice)
     except Exception as error:
@@ -425,6 +433,10 @@ async def on_message(event):
     if choose_button(button_labels(event.message), text):
         await press_buttons(event.message)
         return
+    low = " ".join(text.lower().split())
+    if "answer in your p2 group" in low or ("not here" in low and "/open" in low):
+        await follow_group_instruction(text)
+        return
     if event.message.file:
         size = getattr(event.message.file, "size", 0) or 0
         if size > 20000000:
@@ -442,8 +454,19 @@ async def on_message(event):
             reply = await asyncio.to_thread(answer_task, event.chat_id, text)
         except Exception as error:
             reply = "I could not finish that attempt: %s" % error
-        if reply and not reply.startswith("/open"):
+        if reply and not reply.startswith("/open") and "i'm sorry" not in reply.lower() and "i can’t" not in reply.lower():
             await event.respond(reply[:4000])
+
+
+async def follow_group_instruction(text):
+    command = "/open split-marks" if "split-marks" in text.lower() else ""
+    if not command or not watched_groups or command in group_commands_sent:
+        note_click(text, "P2 group is not registered, so no answer was sent in this chat")
+        return
+    group_commands_sent.add(command)
+    for chat_id in list(watched_groups):
+        await client.send_message(chat_id, command)
+    note_click(text, "sent %s in the P2 group" % command)
 
 
 def answer_task(chat_id, text):
