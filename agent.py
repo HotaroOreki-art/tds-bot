@@ -220,8 +220,9 @@ async def connect_existing(api_id, api_hash, session):
         int(api_id),
         api_hash,
         timeout=15,
-        connection_retries=2,
-        retry_delay=1,
+        connection_retries=1000,
+        retry_delay=2,
+        auto_reconnect=True,
     )
     await asyncio.wait_for(client.connect(), 20)
     if not await client.is_user_authorized():
@@ -234,6 +235,7 @@ async def connect_existing(api_id, api_hash, session):
     state["session"] = client.session.save()
     arm_listener()
     await refresh_groups()
+    ensure_watch()
     if state.get("paused"):
         state["notice"] = "Connected, and the agent is stopped."
         return
@@ -346,6 +348,20 @@ async def refresh_groups():
         name = (dialog.name or "").lower()
         if any(part in name for part in ("p2", "project 2", "project2", "tds")):
             watched_groups.add(dialog.id)
+
+
+def worth_solving(text):
+    low = " ".join((text or "").lower().split())
+    if not low or not should_answer(text):
+        return False
+    skip = (
+        "total marks earned",
+        "has joined",
+        "confirmed",
+        "open a question from games",
+        "answer in your p2 group",
+    )
+    return not any(part in low for part in skip)
 
 
 def should_answer(text):
@@ -484,8 +500,6 @@ async def open_one_game(message):
     opens = remember_menu(message.raw_text or "", labels)
     if not opens:
         return False
-    if current_game:
-        return True
     while game_queue:
         label = game_queue[0]
         if label.lower() in finished_games:
@@ -525,8 +539,108 @@ async def find_and_open_next():
         note_click("games", "finished clicking the games that were listed")
 
 
+watch_task = None
+tried_messages = set()
+
+
+def ensure_watch():
+    global watch_task
+    if watch_task is not None and not watch_task.done():
+        return
+    watch_task = asyncio.ensure_future(stay_awake())
+
+
+async def stay_awake():
+    while True:
+        await asyncio.sleep(20)
+        if client is None:
+            continue
+        try:
+            if not client.is_connected():
+                await client.connect()
+            if not state.get("paused"):
+                await sweep_recent()
+        except Exception as error:
+            note_click("watch", "could not read new messages: %s" % error)
+
+
+async def already_replied(message):
+    async for newer in client.iter_messages(message.chat_id, min_id=message.id, limit=8):
+        reply_to = getattr(getattr(newer, "reply_to", None), "reply_to_msg_id", None)
+        if newer.out and reply_to == message.id:
+            return True
+    return False
+
+
+async def answer_and_send(message, text):
+    if state.get("paused"):
+        return False
+    low = " ".join(text.lower().split())
+    reply = ensure_reply(text, await asyncio.to_thread(answer_task, message.chat_id, text))
+    if state.get("paused") or not (can_send(text, reply) and "/join" not in reply.lower()):
+        note_click(text[:400], "read the new message and could not solve it yet")
+        return False
+    if "reply to this message" in low:
+        await message.reply(reply[:4000])
+    else:
+        await message.respond(reply[:4000])
+    note_click(text[:400], "answered a new message")
+    return True
+
+
+async def sweep_recent():
+    global current_game
+    if client is None or state.get("paused"):
+        return
+    current_game = ""
+    chats = [COURSE_BOT]
+    chats.extend(list(watched_groups))
+    if p2_chat is not None:
+        chats.append(p2_chat)
+    seen_chats = set()
+    for chat in chats:
+        key = getattr(chat, "id", chat)
+        if key in seen_chats:
+            continue
+        seen_chats.add(key)
+        async for message in client.iter_messages(chat, limit=8):
+            if message.out or state.get("paused"):
+                continue
+            sender = await message.get_sender()
+            username = (getattr(sender, "username", None) or "").lower()
+            if username and username != COURSE_BOT:
+                continue
+            text = full_text(message)
+            mark = (getattr(message, "chat_id", key), message.id, text[:180])
+            if mark in tried_messages:
+                continue
+            labels = button_labels(message)
+            fresh = [label for label in open_labels(labels) if label.lower() not in finished_games]
+            if fresh and "total marks" in text.lower():
+                tried_messages.add(mark)
+                for label in fresh:
+                    if label not in game_queue:
+                        game_queue.append(label)
+                await open_one_game(message)
+                continue
+            if not worth_solving(text):
+                continue
+            if await already_replied(message):
+                tried_messages.add(mark)
+                continue
+            tried_messages.add(mark)
+            if message.file and (getattr(message.file, "size", 0) or 0) <= 20000000:
+                path = await message.download_media(file="/tmp")
+                if path:
+                    text += "\nAttached file saved at %s" % path
+            await answer_and_send(message, text)
+
+
 async def walk_all():
     if state.get("paused") or client is None:
+        return
+    await sweep_recent()
+    if state.get("paused"):
         return
     await solve_pending()
     if state.get("paused"):
@@ -658,16 +772,6 @@ async def on_message(event):
         if "3/3" in low:
             await follow_group_instruction("/open split-marks")
         return
-    if awaiting_grade and "correct" in low and "incorrect" not in low:
-        finished_games.add((current_game or "").lower())
-        await find_and_open_next()
-        return
-    retry = any(part in low for part in ("wrong", "incorrect", "try again", "not right"))
-    if awaiting_grade and not retry and "total marks" not in low:
-        finished_games.add((current_game or "").lower())
-        if "?" not in text and "format" not in low and "reply" not in low:
-            await find_and_open_next()
-            return
     if text.count("·") >= 2 and "total marks" in low:
         await find_and_open_next()
         return
