@@ -120,19 +120,9 @@ def install_packages():
         packages_ready.set()
         return
     telethon_ready.set()
-    install_status = "Telegram library ready. Login works now."
-    print(install_status, flush=True)
-    data_error = pip_install(
-        ["pandas", "numpy", "requests", "beautifulsoup4", "openpyxl"],
-        180,
-    )
-    if data_error:
-        install_status = "Login works. Data libraries failed: " + data_error.replace("\n", " ")
-        print(install_status, flush=True)
-    else:
-        install_status = "Ready"
-        print(install_status, flush=True)
     packages_ready.set()
+    install_status = "Ready. Press Send login code."
+    print(install_status, flush=True)
 
 
 def clean_env():
@@ -439,6 +429,7 @@ def keepalive():
 
 
 if __name__ == "__main__":
+    sys.modules["bot"] = sys.modules[__name__]
     import agent
 
     threading.Thread(target=install_packages, daemon=True).start()
