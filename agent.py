@@ -343,6 +343,13 @@ clicked_labels = {}
 group_commands_sent = set()
 p2_chat = None
 creating_group = False
+menu_text = ""
+game_queue = []
+queue_loaded = False
+current_game = ""
+awaiting_grade = False
+finished_games = set()
+answer_attempts = {}
 
 
 def button_labels(message):
@@ -354,22 +361,46 @@ def button_labels(message):
     return labels
 
 
-def choose_button(labels, text):
-    low_text = (text or "").lower()
-    if "not registered" in low_text:
-        for label in labels:
-            if "form a group" in label.lower():
-                return label
-    opens = [label for label in labels if label.lower().startswith("open ")]
-    for label in opens:
-        if "split" in label.lower():
-            return label
-    if opens:
-        return opens[0]
+def game_rank(label):
+    low = label.lower()
+    if "attendance" in low:
+        return 0
+    if "guess" in low or "participation" in low:
+        return 1
+    if "split" in low:
+        return 5
+    if "form" in low:
+        return 6
+    return 3
+
+
+def open_labels(labels):
+    found = []
     for label in labels:
-        if label.lower() == "games":
-            return label
-    return None
+        low = label.lower()
+        if low.startswith("open ") and "refresh" not in low:
+            found.append(label)
+    found.sort(key=game_rank)
+    return found
+
+
+def remember_menu(text, labels):
+    global menu_text, queue_loaded
+    opens = open_labels(labels)
+    if not opens:
+        return opens
+    if text:
+        menu_text = text
+    if not queue_loaded:
+        queue_loaded = True
+        note_click(menu_text[:1500], "read games: " + " | ".join(opens))
+        for label in opens:
+            if "form" in label.lower() and (p2_chat is not None or creating_group):
+                finished_games.add(label.lower())
+                continue
+            if label.lower() not in finished_games:
+                game_queue.append(label)
+    return opens
 
 
 def note_click(question, reply):
@@ -379,48 +410,104 @@ def note_click(question, reply):
         {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "chat_id": 0,
-            "question": question[:300],
-            "reply": reply[:300],
+            "question": question[:1500],
+            "reply": reply[:500],
             "source": "tdsiitmbot",
         }
     )
 
 
-async def press_buttons(message):
-    choice = choose_button(button_labels(message), message.raw_text or "")
-    if not choice:
-        return False
+async def click_label(message, choice, track=True):
+    global current_game, awaiting_grade
     key = (getattr(message, "chat_id", None), message.id, choice)
-    if key in clicked_buttons or time.time() - clicked_labels.get(choice.lower(), 0) < 600:
-        return True
+    if key in clicked_buttons or time.time() - clicked_labels.get(choice.lower(), 0) < 20:
+        return False
     clicked_buttons.add(key)
     clicked_labels[choice.lower()] = time.time()
+    if track:
+        current_game = choice
+        awaiting_grade = False
     try:
         await message.click(text=choice)
     except Exception as error:
         clicked_buttons.discard(key)
+        current_game = ""
         note_click(message.raw_text or "", "click failed %s: %s" % (choice, error))
         return False
-    note_click(message.raw_text or "", "clicked " + choice)
+    note_click((message.raw_text or "")[:500], "clicked " + choice)
     return True
+
+
+async def open_one_game(message):
+    labels = button_labels(message)
+    opens = remember_menu(message.raw_text or "", labels)
+    if not opens:
+        return False
+    if current_game:
+        return True
+    while game_queue:
+        label = game_queue[0]
+        if label.lower() in finished_games:
+            game_queue.pop(0)
+            continue
+        game_queue.pop(0)
+        if await click_label(message, label):
+            return True
+        finished_games.add(label.lower())
+    return False
+
+
+async def find_and_open_next():
+    global current_game, awaiting_grade
+    if client is None:
+        return
+    current_game = ""
+    awaiting_grade = False
+    menu = None
+    games_message = None
+    async for message in client.iter_messages(COURSE_BOT, limit=15):
+        if message.out:
+            continue
+        labels = button_labels(message)
+        if open_labels(labels) and menu is None:
+            menu = message
+        elif any(label.lower() == "games" for label in labels) and games_message is None:
+            games_message = message
+    if menu is not None and game_queue:
+        await open_one_game(menu)
+        return
+    if games_message is not None and not queue_loaded:
+        await click_label(games_message, "Games", track=False)
+        return
+    if not game_queue and queue_loaded and "done" not in finished_games:
+        finished_games.add("done")
+        note_click("games", "finished clicking the games that were listed")
 
 
 async def press_existing_buttons():
     if client is None:
         return
-    seen = []
+    menu = None
+    games_message = None
     async for message in client.iter_messages(COURSE_BOT, limit=20):
         if message.out:
             continue
         labels = button_labels(message)
-        if labels:
-            seen.append(labels)
-        if await press_buttons(message):
-            return
-    note_click("startup", "no game button in " + json.dumps(seen[:6]))
+        if open_labels(labels) and menu is None:
+            menu = message
+        elif any(label.lower() == "games" for label in labels) and games_message is None:
+            games_message = message
+    if menu is not None:
+        await open_one_game(menu)
+        return
+    if games_message is not None:
+        await click_label(games_message, "Games", track=False)
+        return
+    note_click("startup", "no game button in the recent messages")
 
 
 async def on_message(event):
+    global awaiting_grade
     if event.out:
         return
     sender = await event.get_sender()
@@ -433,22 +520,47 @@ async def on_message(event):
     if not event.is_private:
         watched_groups.add(event.chat_id)
     text = event.raw_text or ""
-    if choose_button(button_labels(event.message), text):
-        await press_buttons(event.message)
-        return
     low = " ".join(text.lower().split())
+    labels = button_labels(event.message)
+    if open_labels(labels) and not (current_game and "total marks" not in low):
+        await open_one_game(event.message)
+        return
+    if any(label.lower() == "games" for label in labels) and (
+        "open a question from games" in low or "recognize that command" in low
+    ):
+        if current_game and current_game not in game_queue and answer_attempts.get(current_game, 0) < 2:
+            game_queue.insert(0, current_game)
+        await find_and_open_next()
+        return
+    if any(label.lower() == "games" for label in labels) and not queue_loaded:
+        await click_label(event.message, "Games", track=False)
+        return
     if "answer in your p2 group" in low or ("not here" in low and "/open" in low):
         await follow_group_instruction(text)
+        finished_games.add((current_game or "").lower())
+        await find_and_open_next()
         return
     if "/join" in low and "administrator" in low:
         await create_p2_group()
+        finished_games.add((current_game or "").lower())
+        await find_and_open_next()
         return
     if "confirmed" in low and "/3" in low:
         if "3/3" in low:
             await follow_group_instruction("/open split-marks")
         return
-    if "mark you'll take" in low or "mark you’ll take" in low:
-        note_click(text, "waiting for all three members to agree the split")
+    if awaiting_grade and "correct" in low and "incorrect" not in low:
+        finished_games.add((current_game or "").lower())
+        await find_and_open_next()
+        return
+    retry = any(part in low for part in ("wrong", "incorrect", "try again", "not right"))
+    if awaiting_grade and not retry and "total marks" not in low:
+        finished_games.add((current_game or "").lower())
+        if "?" not in text and "format" not in low and "reply" not in low:
+            await find_and_open_next()
+            return
+    if text.count("·") >= 2 and "total marks" in low:
+        await find_and_open_next()
         return
     if event.message.file:
         size = getattr(event.message.file, "size", 0) or 0
@@ -471,6 +583,12 @@ async def on_message(event):
         blocked = ("i'm sorry", "i can’t", "i can't", "i have created", "administrator", "/join")
         if reply and not reply.startswith("/") and not any(part in reply_low for part in blocked):
             await event.respond(reply[:4000])
+            answer_attempts[current_game] = answer_attempts.get(current_game, 0) + 1
+            if answer_attempts[current_game] >= 3:
+                finished_games.add((current_game or "").lower())
+                await find_and_open_next()
+            else:
+                awaiting_grade = True
 
 
 async def create_p2_group():
@@ -536,16 +654,20 @@ def answer_task(chat_id, text):
             "role": "system",
             "content": (
                 "You are the student, replying from their own Telegram account to @tdsiitmbot. "
-                "Tasks also arrive in the Project 2 group. Use run_python to calculate, download, "
+                "Read the games list and the latest task. Use run_python to calculate, download, "
                 "or read an attached file. Do not invent a figure you can compute. "
                 "If the latest message says the previous answer was wrong, correct it. "
                 "Never send /open, /open_question, or any command the task did not ask for. "
+                "Never claim that a group was created or that someone joined. "
+                "A mark split must look like '0.5 reason' and stay under 200 characters. "
                 "Call the json tool exactly once with the exact Telegram reply in answer. "
                 "Match any format the task demands and add nothing around it."
             ),
         }
     ]
     messages.extend(history)
+    if menu_text:
+        text = "Games list:\n" + menu_text[:3000] + "\n\nLatest message:\n" + text
     messages.append({"role": "user", "content": text})
     final = ""
     for step in range(4):
