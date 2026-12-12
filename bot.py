@@ -2,6 +2,7 @@ import json
 import os
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -21,22 +22,52 @@ def post(url, payload, headers=None):
         return json.loads(response.read().decode())
 
 
+def http_error_text(error):
+    try:
+        body = error.read().decode()
+        data = json.loads(body)
+        detail = data.get("error") or {}
+        code = detail.get("code") or ""
+        message = detail.get("message") or body
+    except Exception:
+        code = ""
+        message = str(error)
+    if code in {"credit_balance_exhausted", "insufficient_quota"} or "no credits" in message.lower():
+        return (
+            "OpenAI has no credits left on this key. "
+            "Add credits at https://platform.openai.com/settings/organization/billing/ "
+            "and send the question again."
+        )
+    return message
+
+
 def answer(question):
-    data = post(
-        "https://api.openai.com/v1/chat/completions",
-        {
-            "model": "gpt-4o-mini",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Answer the question directly. Put the final result first.",
-                },
-                {"role": "user", "content": question},
-            ],
-        },
-        {"Authorization": f"Bearer {KEY}"},
-    )
-    return data["choices"][0]["message"]["content"]
+    payload = {
+        "model": "gpt-4o-mini",
+        "messages": [
+            {
+                "role": "system",
+                "content": "Answer the question directly. Put the final result first.",
+            },
+            {"role": "user", "content": question},
+        ],
+    }
+    headers = {"Authorization": f"Bearer {KEY}"}
+    delay = 2
+    for attempt in range(4):
+        try:
+            data = post("https://api.openai.com/v1/chat/completions", payload, headers)
+            return data["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as error:
+            text = http_error_text(error)
+            if error.code == 429 and "no credits" not in text.lower() and attempt < 3:
+                time.sleep(delay)
+                delay *= 2
+                continue
+            return text
+        except Exception as error:
+            return f"Could not solve that: {error}"
+    return "OpenAI is busy. Send the question again in a minute."
 
 
 class Health(BaseHTTPRequestHandler):
@@ -69,10 +100,7 @@ def poll():
                 text = message.get("text") or ""
                 if not text or text.startswith("/"):
                     continue
-                try:
-                    reply = answer(text)
-                except Exception as error:
-                    reply = f"Could not solve that: {error}"
+                reply = answer(text)
                 post(
                     f"{TG}/sendMessage",
                     {"chat_id": message["chat"]["id"], "text": reply[:4000]},
