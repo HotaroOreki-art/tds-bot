@@ -168,8 +168,8 @@ def web_post(raw_path, raw):
             except OSError:
                 pass
             if loop is not None:
-                asyncio.run_coroutine_threadsafe(walk_all(), loop)
-            state["notice"] = "Resumed. It will read each open question, and skip one it cannot solve."
+                asyncio.run_coroutine_threadsafe(mark_caught_up(), loop)
+            state["notice"] = "Waiting for the next new message."
         else:
             state["notice"] = "Unknown action."
     except Exception as error:
@@ -201,8 +201,7 @@ async def restore():
         return
     try:
         await connect_existing(api_id, api_hash, session)
-        await announce()
-        state["notice"] = "Restored the saved login and turned notifications on."
+        state["notice"] = "Waiting for the next new message."
     except Exception as error:
         state["notice"] = "Saved login did not connect: %s" % error
 
@@ -235,11 +234,11 @@ async def connect_existing(api_id, api_hash, session):
     state["session"] = client.session.save()
     arm_listener()
     await refresh_groups()
+    await mark_caught_up()
     ensure_watch()
     if state.get("paused"):
         state["notice"] = "Connected, and the agent is stopped."
         return
-    await walk_all()
 
 
 def arm_listener():
@@ -341,13 +340,50 @@ async def send_test():
     return "Sent /notifications on and /test_agent to @tdsiitmbot."
 
 
+group_names = set()
+caught_up = {}
+
+
 async def refresh_groups():
     async for dialog in client.iter_dialogs():
         if not (dialog.is_group or dialog.is_channel):
             continue
         name = (dialog.name or "").lower()
-        if any(part in name for part in ("p2", "project 2", "project2", "tds")):
+        if any(part in name for part in ("p2", "project 2", "project2", "tds", "tdm")):
             watched_groups.add(dialog.id)
+            group_names.add(dialog.name or str(dialog.id))
+
+
+def is_new_message(message):
+    chat_id = getattr(message, "chat_id", None)
+    if chat_id not in caught_up:
+        return True
+    return message.id > caught_up[chat_id]
+
+
+def note_seen(message):
+    chat_id = getattr(message, "chat_id", None)
+    caught_up[chat_id] = max(caught_up.get(chat_id, 0), message.id)
+
+
+async def mark_caught_up():
+    if client is None:
+        return
+    chats = [COURSE_BOT]
+    chats.extend(list(watched_groups))
+    if p2_chat is not None:
+        chats.append(p2_chat)
+    seen = set()
+    for chat in chats:
+        key = getattr(chat, "id", chat)
+        if key in seen:
+            continue
+        seen.add(key)
+        async for message in client.iter_messages(chat, limit=1):
+            note_seen(message)
+            break
+    where = ", ".join(sorted(group_names)) or "the course bot chat"
+    note_click("waiting", "caught up. waiting for a new message in " + where)
 
 
 def worth_solving(text):
@@ -609,25 +645,16 @@ async def sweep_recent():
             username = (getattr(sender, "username", None) or "").lower()
             if username and username != COURSE_BOT:
                 continue
+            if not is_new_message(message):
+                continue
             text = full_text(message)
-            mark = (getattr(message, "chat_id", key), message.id, text[:180])
+            mark = (getattr(message, "chat_id", key), message.id)
             if mark in tried_messages:
                 continue
-            labels = button_labels(message)
-            fresh = [label for label in open_labels(labels) if label.lower() not in finished_games]
-            if fresh and "total marks" in text.lower():
-                tried_messages.add(mark)
-                for label in fresh:
-                    if label not in game_queue:
-                        game_queue.append(label)
-                await open_one_game(message)
-                continue
+            tried_messages.add(mark)
+            note_seen(message)
             if not worth_solving(text):
                 continue
-            if await already_replied(message):
-                tried_messages.add(mark)
-                continue
-            tried_messages.add(mark)
             if message.file and (getattr(message.file, "size", 0) or 0) <= 20000000:
                 path = await message.download_media(file="/tmp")
                 if path:
@@ -741,69 +768,21 @@ async def on_message(event):
         return
     if not event.is_private:
         watched_groups.add(event.chat_id)
+    if not is_new_message(event.message):
+        return
+    note_seen(event.message)
     text = full_text(event.message)
     low = " ".join(text.lower().split())
-    labels = button_labels(event.message)
-    if open_labels(labels) and not (current_game and "total marks" not in low):
-        await open_one_game(event.message)
-        return
-    if any(label.lower() == "games" for label in labels) and (
-        "open a question from games" in low or "recognize that command" in low
-    ):
-        if current_game and current_game not in game_queue and answer_attempts.get(current_game, 0) < 2:
-            game_queue.insert(0, current_game)
-        await find_and_open_next()
-        return
-    if any(label.lower() == "games" for label in labels) and not queue_loaded:
-        await click_label(event.message, "Games", track=False)
-        return
     if "answer in your p2 group" in low or ("not here" in low and "/open" in low):
         await follow_group_instruction(text)
-        finished_games.add((current_game or "").lower())
-        await find_and_open_next()
         return
-    if "/join" in low and "administrator" in low:
-        await create_p2_group()
-        finished_games.add((current_game or "").lower())
-        await find_and_open_next()
+    if not worth_solving(text):
         return
-    if "confirmed" in low and "/3" in low:
-        if "3/3" in low:
-            await follow_group_instruction("/open split-marks")
-        return
-    if text.count("·") >= 2 and "total marks" in low:
-        await find_and_open_next()
-        return
-    if event.message.file:
-        size = getattr(event.message.file, "size", 0) or 0
-        if size > 20000000:
-            text += "\nAttached file is too large to download."
-        else:
-            path = await event.download_media(file="/tmp")
-            if path:
-                text += "\nAttached file saved at %s" % path
-    text = text.strip()
-    if not text or not should_answer(text):
-        return
-    lock = chat_locks.setdefault(event.chat_id, asyncio.Lock())
-    async with lock:
-        try:
-            reply = ensure_reply(text, await asyncio.to_thread(answer_task, event.chat_id, text))
-        except Exception as error:
-            reply = "I could not finish that attempt: %s" % error
-        if state.get("paused"):
-            return
-        if can_send(text, reply) and "/join" not in reply.lower():
-            if "reply to this message" in low:
-                await event.reply(reply[:4000])
-            else:
-                await event.respond(reply[:4000])
-            answer_attempts[current_game] = answer_attempts.get(current_game, 0) + 1
-            awaiting_grade = True
-        else:
-            finished_games.add((current_game or "").lower())
-            note_click(text[:400], "skipped this question and moved to the next")
-            await find_and_open_next()
+    if event.message.file and (getattr(event.message.file, "size", 0) or 0) <= 20000000:
+        path = await event.download_media(file="/tmp")
+        if path:
+            text += "\nAttached file saved at %s" % path
+    await answer_and_send(event.message, text)
 
 
 async def create_p2_group():
