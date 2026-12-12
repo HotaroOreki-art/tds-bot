@@ -25,11 +25,41 @@ SYSTEM = (
     "You answer the latest Telegram message for a data-analysis grader. "
     "Earlier messages are context. Use run_python whenever a number, table, "
     "or file can be downloaded or calculated. Do not invent a figure you can compute. "
-    "Your final message must be one JSON object and nothing else. "
-    "Put the result under the key answer, matching the shape the question asks for. "
-    "Set log_url to an empty string. No markdown and no prose outside the JSON. "
-    "If the message is only setup, reply {\"answer\":\"ready\",\"log_url\":\"\"}."
+    "When the answer is ready, call the json tool once. "
+    "Its answer field must match the shape the question asks for. "
+    "Set log_url to an empty string. "
+    "If the message is only setup, call json with answer set to ready."
 )
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_python",
+            "description": "Run Python 3 and return stdout and stderr. Use print() to show the result.",
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "json",
+            "description": "Submit the final answer. Call this once when you are done, instead of writing the answer as text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "answer": {"description": "The result, in the shape the question requested."},
+                    "log_url": {"type": "string"},
+                },
+                "required": ["answer"],
+            },
+        },
+    },
+]
 
 lock = threading.Lock()
 chats = {}
@@ -146,6 +176,24 @@ def extract_json(text):
     return {"answer": raw[:500]}
 
 
+def tool_failure_message(detail):
+    try:
+        data = json.loads(detail)
+        failed = ((data.get("error") or {}).get("failed_generation")) or ""
+    except Exception:
+        failed = ""
+    if not failed:
+        return None
+    try:
+        generated = json.loads(failed)
+    except Exception:
+        return {"role": "assistant", "content": failed}
+    arguments = generated.get("arguments") if isinstance(generated, dict) else None
+    if isinstance(arguments, dict):
+        return {"role": "assistant", "content": json.dumps(arguments)}
+    return {"role": "assistant", "content": failed}
+
+
 def groq(messages, use_tools):
     payload = {
         "model": "openai/gpt-oss-120b",
@@ -154,20 +202,7 @@ def groq(messages, use_tools):
         "messages": messages,
     }
     if use_tools:
-        payload["tools"] = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "run_python",
-                    "description": "Run Python 3 and return stdout and stderr. Use print() to show the result.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"code": {"type": "string"}},
-                        "required": ["code"],
-                    },
-                },
-            }
-        ]
+        payload["tools"] = TOOLS
         payload["tool_choice"] = "auto"
     delay = 2
     for attempt in range(4):
@@ -178,12 +213,15 @@ def groq(messages, use_tools):
                 {"Authorization": "Bearer " + KEY},
             )
         except urllib.error.HTTPError as error:
+            detail = error.read().decode(errors="replace")[:2000]
             if error.code == 429 and attempt < 3:
                 time.sleep(delay)
                 delay *= 2
                 continue
-            detail = error.read().decode(errors="replace")[:300]
-            raise RuntimeError("Groq HTTP %s %s" % (error.code, detail)) from None
+            recovered = tool_failure_message(detail)
+            if recovered:
+                return {"choices": [{"message": recovered}]}
+            raise RuntimeError("Groq HTTP %s %s" % (error.code, detail[:300])) from None
 
 
 def solve(chat_id, text):
@@ -200,6 +238,24 @@ def solve(chat_id, text):
         message = data["choices"][0]["message"]
         calls = message.get("tool_calls") or []
         if calls and use_tools:
+            finished = None
+            python_calls = []
+            for call in calls:
+                function = call.get("function") or {}
+                name = function.get("name") or ""
+                try:
+                    args = json.loads(function.get("arguments") or "{}")
+                except Exception:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                if name == "json" or "answer" in args and "code" not in args:
+                    finished = args
+                else:
+                    python_calls.append((call, function, args))
+            if finished is not None and not python_calls:
+                final = json.dumps(finished)
+                break
             messages.append(
                 {
                     "role": "assistant",
@@ -207,12 +263,7 @@ def solve(chat_id, text):
                     "tool_calls": calls,
                 }
             )
-            for call in calls:
-                function = call.get("function") or {}
-                try:
-                    args = json.loads(function.get("arguments") or "{}")
-                except Exception:
-                    args = {}
+            for call, function, args in python_calls:
                 code = args.get("code") or ""
                 output = run_python(code[:20000])
                 steps.append({"code": code[:2000], "output": output[:2000]})
@@ -224,6 +275,9 @@ def solve(chat_id, text):
                         "content": output,
                     }
                 )
+            if finished is not None:
+                final = json.dumps(finished)
+                break
             continue
         final = message.get("content") or ""
         break
