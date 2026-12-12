@@ -440,7 +440,7 @@ async def on_message(event):
     if "answer in your p2 group" in low or ("not here" in low and "/open" in low):
         await follow_group_instruction(text)
         return
-    if "form a telegram group" in low and "/join" in low:
+    if "/join" in low and "administrator" in low:
         await create_p2_group()
         return
     if event.message.file:
@@ -461,8 +461,8 @@ async def on_message(event):
         except Exception as error:
             reply = "I could not finish that attempt: %s" % error
         reply_low = reply.lower()
-        blocked = ("i'm sorry", "i can’t", "i can't", "i have created", "as an administrator")
-        if reply and not reply.startswith("/open") and not any(part in reply_low for part in blocked):
+        blocked = ("i'm sorry", "i can’t", "i can't", "i have created", "administrator", "/join")
+        if reply and not reply.startswith("/") and not any(part in reply_low for part in blocked):
             await event.respond(reply[:4000])
 
 
@@ -478,16 +478,26 @@ async def create_p2_group():
                 watched_groups.add(dialog.id)
                 break
         if p2_chat is None:
-            from telethon.tl.functions.messages import CreateChatRequest, EditChatAdminRequest
+            from telethon.tl.functions.messages import CreateChatRequest
 
             created = await client(CreateChatRequest(["tdsiitmbot"], "TDS P2"))
-            chat = created.chats[0]
-            p2_chat = chat
-            watched_groups.add(chat.id)
-            try:
-                await client(EditChatAdminRequest(chat.id, "tdsiitmbot", True))
-            except Exception as error:
-                note_click("form a group", "group exists but admin change failed: %s" % error)
+            updates = getattr(created, "updates", created)
+            chats = list(getattr(updates, "chats", None) or [])
+            if not chats:
+                raise RuntimeError("Telegram created no chat: %s" % type(created).__name__)
+            p2_chat = chats[0]
+            watched_groups.add(p2_chat.id)
+        from telethon.tl.functions.messages import AddChatUserRequest, EditChatAdminRequest
+
+        try:
+            await client(AddChatUserRequest(p2_chat.id, "tdsiitmbot", 0))
+        except Exception as error:
+            if "already" not in str(error).lower():
+                note_click("form a group", "could not add the bot: %s" % error)
+        try:
+            await client(EditChatAdminRequest(p2_chat.id, "tdsiitmbot", True))
+        except Exception as error:
+            note_click("form a group", "admin change failed: %s" % error)
         if "/join" not in group_commands_sent:
             group_commands_sent.add("/join")
             await client.send_message(p2_chat, "/join")
