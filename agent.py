@@ -214,6 +214,7 @@ async def connect_existing(api_id, api_hash, session):
     arm_listener()
     await refresh_groups()
     await press_existing_buttons()
+    await create_p2_group()
 
 
 def arm_listener():
@@ -340,6 +341,8 @@ def should_answer(text):
 clicked_buttons = set()
 clicked_labels = {}
 group_commands_sent = set()
+p2_chat = None
+creating_group = False
 
 
 def button_labels(message):
@@ -437,6 +440,9 @@ async def on_message(event):
     if "answer in your p2 group" in low or ("not here" in low and "/open" in low):
         await follow_group_instruction(text)
         return
+    if "form a telegram group" in low and "/join" in low:
+        await create_p2_group()
+        return
     if event.message.file:
         size = getattr(event.message.file, "size", 0) or 0
         if size > 20000000:
@@ -454,17 +460,51 @@ async def on_message(event):
             reply = await asyncio.to_thread(answer_task, event.chat_id, text)
         except Exception as error:
             reply = "I could not finish that attempt: %s" % error
-        if reply and not reply.startswith("/open") and "i'm sorry" not in reply.lower() and "i can’t" not in reply.lower():
+        reply_low = reply.lower()
+        blocked = ("i'm sorry", "i can’t", "i can't", "i have created", "as an administrator")
+        if reply and not reply.startswith("/open") and not any(part in reply_low for part in blocked):
             await event.respond(reply[:4000])
+
+
+async def create_p2_group():
+    global p2_chat, creating_group
+    if creating_group or p2_chat is not None:
+        return
+    creating_group = True
+    try:
+        async for dialog in client.iter_dialogs():
+            if (dialog.name or "").strip() == "TDS P2":
+                p2_chat = dialog.entity
+                watched_groups.add(dialog.id)
+                break
+        if p2_chat is None:
+            from telethon.tl.functions.messages import CreateChatRequest, EditChatAdminRequest
+
+            created = await client(CreateChatRequest(["tdsiitmbot"], "TDS P2"))
+            chat = created.chats[0]
+            p2_chat = chat
+            watched_groups.add(chat.id)
+            try:
+                await client(EditChatAdminRequest(chat.id, "tdsiitmbot", True))
+            except Exception as error:
+                note_click("form a group", "group exists but admin change failed: %s" % error)
+        if "/join" not in group_commands_sent:
+            group_commands_sent.add("/join")
+            await client.send_message(p2_chat, "/join")
+        note_click("form a group", "created or reused TDS P2, made the bot an admin, and sent /join")
+    except Exception as error:
+        creating_group = False
+        note_click("form a group", "could not create the group: %s" % error)
 
 
 async def follow_group_instruction(text):
     command = "/open split-marks" if "split-marks" in text.lower() else ""
-    if not command or not watched_groups or command in group_commands_sent:
+    if not command or command in group_commands_sent or (p2_chat is None and not watched_groups):
         note_click(text, "P2 group is not registered, so no answer was sent in this chat")
         return
     group_commands_sent.add(command)
-    for chat_id in list(watched_groups):
+    targets = [p2_chat] if p2_chat is not None else list(watched_groups)
+    for chat_id in targets:
         await client.send_message(chat_id, command)
     note_click(text, "sent %s in the P2 group" % command)
 
