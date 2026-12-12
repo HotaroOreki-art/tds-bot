@@ -526,10 +526,10 @@ async def solve_pending():
             if path:
                 text += "\nAttached file saved at %s" % path
         reply = ensure_reply(text, await asyncio.to_thread(answer_task, message.chat_id, text))
-        reply_low = (reply or "").lower()
-        blocked = ("i'm sorry", "i can’t", "i can't", "i have created", "administrator")
-        if not reply or any(part in reply_low for part in blocked):
-            note_click(text[:400], "no answer yet")
+        if not can_send(text, reply):
+            if "attendance" in low:
+                finished_games.add("open attendance")
+            note_click(text[:400], "held back an answer that was not a real result")
             return
         if "reply to this message" in low:
             await message.reply(reply[:4000])
@@ -640,9 +640,7 @@ async def on_message(event):
             reply = ensure_reply(text, await asyncio.to_thread(answer_task, event.chat_id, text))
         except Exception as error:
             reply = "I could not finish that attempt: %s" % error
-        reply_low = reply.lower()
-        blocked = ("i'm sorry", "i can’t", "i can't", "i have created", "administrator", "/join")
-        if reply and (not reply.startswith("/") or reply.lower().startswith("/answer")) and not any(part in reply_low for part in blocked):
+        if can_send(text, reply) and "/join" not in reply.lower():
             if "reply to this message" in low:
                 await event.reply(reply[:4000])
             else:
@@ -706,6 +704,23 @@ async def follow_group_instruction(text):
     for chat_id in targets:
         await client.send_message(chat_id, command)
     note_click(text, "sent %s in the P2 group" % command)
+
+
+def can_send(text, reply):
+    answer = (reply or "").strip()
+    low = (text or "").lower()
+    if not answer:
+        return False
+    if answer.lower() in {"none", "null", "n/a"} or answer.lower().endswith(" none"):
+        return False
+    if "attendance" in low and "@" not in answer:
+        return False
+    blocked = ("i'm sorry", "i can’t", "i can't", "i have created", "administrator")
+    if any(part in answer.lower() for part in blocked):
+        return False
+    if answer.startswith("/") and not answer.lower().startswith("/answer"):
+        return False
+    return True
 
 
 def ensure_reply(text, reply):
