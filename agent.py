@@ -72,7 +72,10 @@ def web_get(raw_path):
 
 
 def form_body():
+    import bot
+
     status = "Connected as @%s." % state["username"] if state["connected"] else "Not connected yet."
+    status = status + " " + bot.install_status
     session_box = ""
     if state["session"]:
         session_box = (
@@ -163,11 +166,11 @@ async def restore():
     import bot
 
     for _ in range(60):
-        if bot.packages_ready.is_set():
+        if bot.telethon_ready.is_set():
             break
         await asyncio.sleep(2)
     else:
-        state["notice"] = "The server is still installing. Reload this page in a minute."
+        state["notice"] = bot.install_status
         return
     session = os.environ.get("TELEGRAM_SESSION", "").strip()
     api_id = os.environ.get("TELEGRAM_API_ID", "").strip()
@@ -240,8 +243,8 @@ async def send_code(api_id, api_hash, phone):
         return "Phone must start with + and the country code, for example +91."
     import bot
 
-    if not bot.packages_ready.is_set():
-        return "The server is still installing. Wait one minute and press Send login code again."
+    if not bot.telethon_ready.is_set():
+        return bot.install_status
     if client is not None:
         await client.disconnect()
     listening = False
@@ -353,7 +356,7 @@ async def on_message(event):
 def answer_task(chat_id, text):
     import bot
 
-    bot.packages_ready.wait(120)
+    bot.packages_ready.wait(1)
     history = list(chat_history.get(chat_id, []))
     messages = [
         {

@@ -64,6 +64,8 @@ TOOLS = [
 lock = threading.Lock()
 chats = {}
 packages_ready = threading.Event()
+telethon_ready = threading.Event()
+install_status = "Starting"
 logs = []
 
 
@@ -82,26 +84,54 @@ def post(url, payload, headers=None, timeout=90):
         return json.loads(response.read().decode())
 
 
-def install_packages():
+def pip_install(packages, timeout):
+    print("pip install " + " ".join(packages), flush=True)
     try:
-        subprocess.check_call(
+        result = subprocess.run(
             [
                 sys.executable,
                 "-m",
                 "pip",
                 "install",
                 "--disable-pip-version-check",
-                "-q",
-                "pandas",
-                "numpy",
-                "requests",
-                "beautifulsoup4",
-                "openpyxl",
-                "telethon",
-            ]
+                "--timeout",
+                "25",
+                *packages,
+            ],
+            timeout=timeout,
+            capture_output=True,
+            text=True,
         )
-    except Exception as error:
-        append_log({"event": "package_install_failed", "error": str(error)})
+    except subprocess.TimeoutExpired:
+        return "timed out"
+    if result.returncode != 0:
+        return (result.stderr or result.stdout or "pip failed")[-500:]
+    return ""
+
+
+def install_packages():
+    global install_status
+    install_status = "Installing the Telegram library"
+    print(install_status, flush=True)
+    error = pip_install(["telethon"], 90)
+    if error:
+        install_status = "Telegram library failed: " + error.replace("\n", " ")
+        print(install_status, flush=True)
+        packages_ready.set()
+        return
+    telethon_ready.set()
+    install_status = "Telegram library ready. Login works now."
+    print(install_status, flush=True)
+    data_error = pip_install(
+        ["pandas", "numpy", "requests", "beautifulsoup4", "openpyxl"],
+        180,
+    )
+    if data_error:
+        install_status = "Login works. Data libraries failed: " + data_error.replace("\n", " ")
+        print(install_status, flush=True)
+    else:
+        install_status = "Ready"
+        print(install_status, flush=True)
     packages_ready.set()
 
 
