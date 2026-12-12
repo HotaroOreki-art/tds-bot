@@ -213,13 +213,17 @@ async def connect_existing(api_id, api_hash, session):
     state["session"] = client.session.save()
     arm_listener()
     await refresh_groups()
+    await press_existing_buttons()
 
 
 def arm_listener():
     global listening
     if listening or client is None:
         return
+    from telethon import events
+
     client.add_event_handler(on_message, incoming_event())
+    client.add_event_handler(on_message, events.MessageEdited(incoming=True))
     listening = True
 
 
@@ -292,6 +296,7 @@ async def sign_in(code, password):
     arm_listener()
     await refresh_groups()
     await send_test()
+    await press_existing_buttons()
     return "Signed in as @%s. Notifications are on, and /test_agent was sent." % state["username"]
 
 
@@ -319,6 +324,66 @@ async def refresh_groups():
             watched_groups.add(dialog.id)
 
 
+def should_answer(text):
+    low = " ".join(text.lower().split())
+    ignored = (
+        "optional new-question",
+        "essential game messages",
+        "i don't recognize that command",
+        "i don’t recognize that command",
+        "open a question from games before sending an answer",
+        "correct. your agent can receive a task",
+    )
+    return not any(part in low for part in ignored)
+
+
+clicked_buttons = set()
+
+
+def button_labels(message):
+    labels = []
+    for row in message.buttons or []:
+        for button in row:
+            if button.text:
+                labels.append(button.text)
+    return labels
+
+
+def choose_button(labels, text):
+    opens = [label for label in labels if label.lower().startswith("open ")]
+    for label in opens:
+        if "split" in label.lower():
+            return label
+    if opens:
+        return opens[0]
+    for label in labels:
+        if label.lower() == "games":
+            return label
+    return None
+
+
+async def press_buttons(message):
+    choice = choose_button(button_labels(message), message.raw_text or "")
+    if not choice:
+        return False
+    key = (getattr(message, "chat_id", None), message.id, choice)
+    if key in clicked_buttons:
+        return False
+    clicked_buttons.add(key)
+    await message.click(text=choice)
+    return True
+
+
+async def press_existing_buttons():
+    if client is None:
+        return
+    async for message in client.iter_messages(COURSE_BOT, limit=20):
+        if message.out:
+            continue
+        if await press_buttons(message):
+            return
+
+
 async def on_message(event):
     if event.out:
         return
@@ -331,6 +396,9 @@ async def on_message(event):
         return
     if not event.is_private:
         watched_groups.add(event.chat_id)
+    if button_labels(event.message):
+        await press_buttons(event.message)
+        return
     text = event.raw_text or ""
     if event.message.file:
         size = getattr(event.message.file, "size", 0) or 0
@@ -341,7 +409,7 @@ async def on_message(event):
             if path:
                 text += "\nAttached file saved at %s" % path
     text = text.strip()
-    if not text:
+    if not text or not should_answer(text):
         return
     lock = chat_locks.setdefault(event.chat_id, asyncio.Lock())
     async with lock:
@@ -349,7 +417,7 @@ async def on_message(event):
             reply = await asyncio.to_thread(answer_task, event.chat_id, text)
         except Exception as error:
             reply = "I could not finish that attempt: %s" % error
-        if reply:
+        if reply and not reply.startswith("/open"):
             await event.respond(reply[:4000])
 
 
@@ -366,6 +434,7 @@ def answer_task(chat_id, text):
                 "Tasks also arrive in the Project 2 group. Use run_python to calculate, download, "
                 "or read an attached file. Do not invent a figure you can compute. "
                 "If the latest message says the previous answer was wrong, correct it. "
+                "Never send /open, /open_question, or any command the task did not ask for. "
                 "Call the json tool exactly once with the exact Telegram reply in answer. "
                 "Match any format the task demands and add nothing around it."
             ),
@@ -428,8 +497,27 @@ def answer_task(chat_id, text):
         final = data["choices"][0]["message"].get("content") or ""
     parsed = bot.extract_json(final)
     reply = parsed.get("answer", final)
-    if not isinstance(reply, str):
-        reply = json.dumps(reply, ensure_ascii=False)
+    if isinstance(reply, dict):
+        reply = (
+            reply.get("reply")
+            or reply.get("text")
+            or reply.get("command")
+            or reply.get("message")
+            or ""
+        )
+    reply = str(reply or "").strip()
+    if reply.startswith("{") and reply.endswith("}"):
+        try:
+            wrapped = json.loads(reply)
+        except Exception:
+            wrapped = None
+        if isinstance(wrapped, dict):
+            reply = str(
+                wrapped.get("reply")
+                or wrapped.get("answer")
+                or wrapped.get("text")
+                or reply
+            ).strip()
     saved = chat_history.setdefault(chat_id, [])
     saved.append({"role": "user", "content": text[:4000]})
     saved.append({"role": "assistant", "content": reply[:4000]})
