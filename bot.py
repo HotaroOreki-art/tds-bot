@@ -1,5 +1,8 @@
 import json
 import os
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -7,74 +10,262 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BOT = os.environ["TELEGRAM_BOT_TOKEN"]
-KEY = os.environ["OPENAI_API_KEY"]
+KEY = os.environ["GROQ_API_KEY"]
 PORT = int(os.environ.get("PORT", "8000"))
-TG = f"https://api.telegram.org/bot{BOT}"
+BASE = (
+    os.environ.get("RENDER_EXTERNAL_URL")
+    or os.environ.get("BASE_URL")
+    or "https://tds-bot-16hk.onrender.com"
+).rstrip("/")
+LOG_URL = BASE + "/run.jsonl"
+TG = "https://api.telegram.org/bot" + BOT
+LOG_PATH = "/tmp/run.jsonl"
+
+SYSTEM = (
+    "You answer the latest Telegram message for a data-analysis grader. "
+    "Earlier messages are context. Use run_python whenever a number, table, "
+    "or file can be downloaded or calculated. Do not invent a figure you can compute. "
+    "Your final message must be one JSON object and nothing else. "
+    "Put the result under the key answer, matching the shape the question asks for. "
+    "Set log_url to an empty string. No markdown and no prose outside the JSON. "
+    "If the message is only setup, reply {\"answer\":\"ready\",\"log_url\":\"\"}."
+)
+
+lock = threading.Lock()
+chats = {}
+packages_ready = threading.Event()
+logs = []
 
 
-def post(url, payload, headers=None):
+def post(url, payload, headers=None, timeout=90):
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", **(headers or {})},
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "tds-bot/1.0",
+            "Accept": "application/json",
+            **(headers or {}),
+        },
     )
-    with urllib.request.urlopen(req, timeout=90) as response:
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.loads(response.read().decode())
 
 
-def http_error_text(error):
+def install_packages():
     try:
-        body = error.read().decode()
-        data = json.loads(body)
-        detail = data.get("error") or {}
-        code = detail.get("code") or ""
-        message = detail.get("message") or body
-    except Exception:
-        code = ""
-        message = str(error)
-    if code in {"credit_balance_exhausted", "insufficient_quota"} or "no credits" in message.lower():
-        return (
-            "OpenAI has no credits left on this key. "
-            "Add credits at https://platform.openai.com/settings/organization/billing/ "
-            "and send the question again."
+        subprocess.check_call(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "-q",
+                "pandas",
+                "numpy",
+                "requests",
+                "beautifulsoup4",
+                "openpyxl",
+            ]
         )
-    return message
+    except Exception as error:
+        append_log({"event": "package_install_failed", "error": str(error)})
+    packages_ready.set()
 
 
-def answer(question):
+def clean_env():
+    env = os.environ.copy()
+    for name in list(env):
+        upper = name.upper()
+        if any(part in upper for part in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
+            env.pop(name, None)
+    return env
+
+
+def run_python(code):
+    packages_ready.wait(timeout=90)
+    handle, path = tempfile.mkstemp(suffix=".py", dir="/tmp")
+    try:
+        with os.fdopen(handle, "w") as script:
+            script.write(code)
+        try:
+            proc = subprocess.run(
+                [sys.executable, path],
+                capture_output=True,
+                timeout=30,
+                env=clean_env(),
+                cwd="/tmp",
+            )
+        except subprocess.TimeoutExpired:
+            return "timed out after 30 seconds"
+        out = proc.stdout.decode(errors="replace")
+        err = proc.stderr.decode(errors="replace")
+        text = out
+        if err:
+            text += ("\n" + err if text else err)
+        if proc.returncode != 0:
+            text = "exit %s\n%s" % (proc.returncode, text)
+        text = text.strip() or "(no output)"
+        return text[-4000:]
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def append_log(entry):
+    line = json.dumps(entry, ensure_ascii=False)
+    with lock:
+        logs.append(line)
+        with open(LOG_PATH, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+
+def extract_json(text):
+    raw = (text or "").strip()
+    start = raw.find("{")
+    if start < 0:
+        return {"answer": raw[:500]}
+    depth = 0
+    for index, char in enumerate(raw[start:], start):
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                chunk = raw[start : index + 1]
+                try:
+                    parsed = json.loads(chunk)
+                except Exception:
+                    return {"answer": raw[:500]}
+                if isinstance(parsed, dict) and "answer" in parsed:
+                    return parsed
+                return {"answer": parsed}
+    return {"answer": raw[:500]}
+
+
+def groq(messages, use_tools):
     payload = {
-        "model": "gpt-4o-mini",
-        "messages": [
-            {
-                "role": "system",
-                "content": "Answer the question directly. Put the final result first.",
-            },
-            {"role": "user", "content": question},
-        ],
+        "model": "openai/gpt-oss-120b",
+        "temperature": 0,
+        "max_tokens": 1200,
+        "messages": messages,
     }
-    headers = {"Authorization": f"Bearer {KEY}"}
+    if use_tools:
+        payload["tools"] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_python",
+                    "description": "Run Python 3 and return stdout and stderr. Use print() to show the result.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"code": {"type": "string"}},
+                        "required": ["code"],
+                    },
+                },
+            }
+        ]
+        payload["tool_choice"] = "auto"
     delay = 2
     for attempt in range(4):
         try:
-            data = post("https://api.openai.com/v1/chat/completions", payload, headers)
-            return data["choices"][0]["message"]["content"]
+            return post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                payload,
+                {"Authorization": "Bearer " + KEY},
+            )
         except urllib.error.HTTPError as error:
-            text = http_error_text(error)
-            if error.code == 429 and "no credits" not in text.lower() and attempt < 3:
+            if error.code == 429 and attempt < 3:
                 time.sleep(delay)
                 delay *= 2
                 continue
-            return text
-        except Exception as error:
-            return f"Could not solve that: {error}"
-    return "OpenAI is busy. Send the question again in a minute."
+            detail = error.read().decode(errors="replace")[:300]
+            raise RuntimeError("Groq HTTP %s %s" % (error.code, detail)) from None
 
 
-class Health(BaseHTTPRequestHandler):
+def solve(chat_id, text):
+    deadline = time.time() + 200
+    with lock:
+        history = list(chats.get(chat_id, []))
+    messages = [{"role": "system", "content": SYSTEM}] + history
+    messages.append({"role": "user", "content": text})
+    steps = []
+    final = ""
+    for step in range(6):
+        use_tools = step < 5 and time.time() < deadline - 25
+        data = groq(messages, use_tools)
+        message = data["choices"][0]["message"]
+        calls = message.get("tool_calls") or []
+        if calls and use_tools:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": message.get("content") or "",
+                    "tool_calls": calls,
+                }
+            )
+            for call in calls:
+                function = call.get("function") or {}
+                try:
+                    args = json.loads(function.get("arguments") or "{}")
+                except Exception:
+                    args = {}
+                code = args.get("code") or ""
+                output = run_python(code[:20000])
+                steps.append({"code": code[:2000], "output": output[:2000]})
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.get("id"),
+                        "name": function.get("name") or "run_python",
+                        "content": output,
+                    }
+                )
+            continue
+        final = message.get("content") or ""
+        break
+    if not final:
+        data = groq(
+            messages + [{"role": "user", "content": "Reply now with only the JSON object."}],
+            False,
+        )
+        final = data["choices"][0]["message"].get("content") or ""
+    obj = extract_json(final)
+    obj["log_url"] = LOG_URL
+    reply = json.dumps(obj, ensure_ascii=False)
+    with lock:
+        saved = chats.setdefault(chat_id, [])
+        saved.append({"role": "user", "content": text})
+        saved.append({"role": "assistant", "content": reply})
+        del saved[:-16]
+    append_log(
+        {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "chat_id": chat_id,
+            "question": text,
+            "steps": steps,
+            "reply": obj,
+        }
+    )
+    return reply[:4000]
+
+
+class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        body = b'{"ok":true}'
+        path = self.path.split("?", 1)[0]
+        if path == "/run.jsonl":
+            with lock:
+                body = ("\n".join(logs) + ("\n" if logs else "")).encode()
+            content_type = "application/x-ndjson"
+        else:
+            body = b'{"ok":true}'
+            content_type = "application/json"
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
@@ -83,7 +274,11 @@ class Health(BaseHTTPRequestHandler):
 
 
 def serve():
-    ThreadingHTTPServer(("0.0.0.0", PORT), Health).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+
+
+def send(chat_id, text):
+    post(TG + "/sendMessage", {"chat_id": chat_id, "text": text})
 
 
 def poll():
@@ -91,24 +286,41 @@ def poll():
     while True:
         try:
             updates = post(
-                f"{TG}/getUpdates",
+                TG + "/getUpdates",
                 {"timeout": 25, "offset": offset},
+                timeout=40,
             ).get("result", [])
             for update in updates:
                 offset = update["update_id"] + 1
-                message = update.get("message") or {}
-                text = message.get("text") or ""
-                if not text or text.startswith("/"):
+                message = update.get("message") or update.get("edited_message") or {}
+                chat = message.get("chat") or {}
+                if "id" not in chat:
                     continue
-                reply = answer(text)
-                post(
-                    f"{TG}/sendMessage",
-                    {"chat_id": message["chat"]["id"], "text": reply[:4000]},
-                )
+                text = message.get("text") or message.get("caption") or ""
+                try:
+                    if not text:
+                        reply = json.dumps(
+                            {"answer": "no text in that message", "log_url": LOG_URL}
+                        )
+                    else:
+                        reply = solve(chat["id"], text)
+                except Exception as error:
+                    reply = json.dumps(
+                        {"answer": "internal error: %s" % error, "log_url": LOG_URL}
+                    )
+                try:
+                    send(chat["id"], reply)
+                except Exception:
+                    time.sleep(2)
+                    try:
+                        send(chat["id"], reply[:3500])
+                    except Exception:
+                        pass
         except Exception:
             time.sleep(3)
 
 
 if __name__ == "__main__":
+    threading.Thread(target=install_packages, daemon=True).start()
     threading.Thread(target=poll, daemon=True).start()
     serve()
