@@ -23,6 +23,7 @@ state = {
     "api_hash": os.environ.get("TELEGRAM_API_HASH", "").strip(),
     "notice": "",
     "session": "",
+    "paused": os.path.exists("/tmp/tds-agent-paused") or os.environ.get("AGENT_PAUSED") == "1",
 }
 
 
@@ -90,8 +91,13 @@ def form_body():
             html_escape(state["api_hash"]),
             html_escape(state["session"]),
         )
+    running = "Stopped" if state.get("paused") else "Running"
     return (
         "<p>%s</p>"
+        "<h2>Agent is %s</h2>"
+        "<form method=post><button name=action value=stop>Stop the agent</button></form>"
+        "<form method=post><button name=action value=resume>Resume and try every question</button></form>"
+        "<p>Stop keeps the login on and sends nothing. Resume reads each open question and moves on when one cannot be solved.</p>"
         "<p>Create the API id and hash at https://my.telegram.org under API development tools.</p>"
         "<p><b>The code does not come as an SMS.</b> Open the Telegram app. "
         "It arrives as a message from Telegram. Type that code on this page, not in chat.</p>"
@@ -108,6 +114,7 @@ def form_body():
         "<p>%s</p>%s"
     ) % (
         html_escape(status),
+        running,
         html_escape(state["api_id"]),
         html_escape(state["api_hash"]),
         html_escape(state["phone"]),
@@ -149,6 +156,20 @@ def web_post(raw_path, raw):
             )
         elif action == "test":
             state["notice"] = schedule(send_test())
+        elif action == "stop":
+            state["paused"] = True
+            with open("/tmp/tds-agent-paused", "w") as handle:
+                handle.write("1")
+            state["notice"] = "Stopped. It will not click games or send answers."
+        elif action == "resume":
+            state["paused"] = False
+            try:
+                os.remove("/tmp/tds-agent-paused")
+            except OSError:
+                pass
+            if loop is not None:
+                asyncio.run_coroutine_threadsafe(walk_all(), loop)
+            state["notice"] = "Resumed. It will read each open question, and skip one it cannot solve."
         else:
             state["notice"] = "Unknown action."
     except Exception as error:
@@ -213,9 +234,10 @@ async def connect_existing(api_id, api_hash, session):
     state["session"] = client.session.save()
     arm_listener()
     await refresh_groups()
-    await solve_pending()
-    await press_existing_buttons()
-    await create_p2_group()
+    if state.get("paused"):
+        state["notice"] = "Connected, and the agent is stopped."
+        return
+    await walk_all()
 
 
 def arm_listener():
@@ -436,6 +458,8 @@ def note_click(question, reply):
 
 async def click_label(message, choice, track=True):
     global current_game, awaiting_grade
+    if state.get("paused"):
+        return False
     key = (getattr(message, "chat_id", None), message.id, choice)
     if key in clicked_buttons or time.time() - clicked_labels.get(choice.lower(), 0) < 20:
         return False
@@ -501,18 +525,37 @@ async def find_and_open_next():
         note_click("games", "finished clicking the games that were listed")
 
 
-async def solve_pending():
-    if client is None:
+async def walk_all():
+    if state.get("paused") or client is None:
         return
-    async for message in client.iter_messages(COURSE_BOT, limit=8):
+    await solve_pending()
+    if state.get("paused"):
+        return
+    await press_existing_buttons()
+    if state.get("paused"):
+        return
+    await create_p2_group()
+
+
+async def solve_pending():
+    if client is None or state.get("paused"):
+        return
+    pending = []
+    async for message in client.iter_messages(COURSE_BOT, limit=40):
         if message.out:
             continue
         text = full_text(message)
         low = text.lower()
         if "reply to this message" not in low and "/answer " not in low:
             continue
+        pending.append(message)
+    for message in reversed(pending):
+        if state.get("paused"):
+            return
+        text = full_text(message)
+        low = text.lower()
         already = False
-        async for newer in client.iter_messages(COURSE_BOT, min_id=message.id, limit=8):
+        async for newer in client.iter_messages(COURSE_BOT, min_id=message.id, limit=12):
             reply_to = getattr(getattr(newer, "reply_to", None), "reply_to_msg_id", None)
             if newer.out and reply_to == message.id:
                 already = True
@@ -520,6 +563,10 @@ async def solve_pending():
         if already:
             if "attendance" in low:
                 finished_games.add("open attendance")
+            elif "guess" in low or "participation" in low:
+                finished_games.add("open participation guess 2")
+            elif "split" in low:
+                finished_games.add("open split the marks")
             continue
         if message.file and (getattr(message.file, "size", 0) or 0) <= 20000000:
             path = await message.download_media(file="/tmp")
@@ -529,7 +576,9 @@ async def solve_pending():
         if not can_send(text, reply):
             if "attendance" in low:
                 finished_games.add("open attendance")
-            note_click(text[:400], "held back an answer that was not a real result")
+            note_click(text[:400], "skipped this question and moved to the next")
+            continue
+        if state.get("paused"):
             return
         if "reply to this message" in low:
             await message.reply(reply[:4000])
@@ -542,15 +591,14 @@ async def solve_pending():
         elif "split" in low:
             finished_games.add("open split the marks")
         note_click(text[:400], "answered pending question")
-        return
 
 
 async def press_existing_buttons():
-    if client is None:
+    if client is None or state.get("paused"):
         return
     menu = None
     games_message = None
-    async for message in client.iter_messages(COURSE_BOT, limit=20):
+    async for message in client.iter_messages(COURSE_BOT, limit=40):
         if message.out:
             continue
         labels = button_labels(message)
@@ -569,7 +617,7 @@ async def press_existing_buttons():
 
 async def on_message(event):
     global awaiting_grade
-    if event.out:
+    if event.out or state.get("paused"):
         return
     sender = await event.get_sender()
     username = (getattr(sender, "username", None) or "").lower()
@@ -640,17 +688,19 @@ async def on_message(event):
             reply = ensure_reply(text, await asyncio.to_thread(answer_task, event.chat_id, text))
         except Exception as error:
             reply = "I could not finish that attempt: %s" % error
+        if state.get("paused"):
+            return
         if can_send(text, reply) and "/join" not in reply.lower():
             if "reply to this message" in low:
                 await event.reply(reply[:4000])
             else:
                 await event.respond(reply[:4000])
             answer_attempts[current_game] = answer_attempts.get(current_game, 0) + 1
-            if answer_attempts[current_game] >= 3:
-                finished_games.add((current_game or "").lower())
-                await find_and_open_next()
-            else:
-                awaiting_grade = True
+            awaiting_grade = True
+        else:
+            finished_games.add((current_game or "").lower())
+            note_click(text[:400], "skipped this question and moved to the next")
+            await find_and_open_next()
 
 
 async def create_p2_group():
