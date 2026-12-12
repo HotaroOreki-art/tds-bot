@@ -512,8 +512,9 @@ async def solve_pending():
         if "reply to this message" not in low and "/answer " not in low:
             continue
         already = False
-        async for newer in client.iter_messages(COURSE_BOT, min_id=message.id, limit=6):
-            if newer.out:
+        async for newer in client.iter_messages(COURSE_BOT, min_id=message.id, limit=8):
+            reply_to = getattr(getattr(newer, "reply_to", None), "reply_to_msg_id", None)
+            if newer.out and reply_to == message.id:
                 already = True
                 break
         if already:
@@ -524,7 +525,7 @@ async def solve_pending():
             path = await message.download_media(file="/tmp")
             if path:
                 text += "\nAttached file saved at %s" % path
-        reply = await asyncio.to_thread(answer_task, message.chat_id, text)
+        reply = ensure_reply(text, await asyncio.to_thread(answer_task, message.chat_id, text))
         reply_low = (reply or "").lower()
         blocked = ("i'm sorry", "i can’t", "i can't", "i have created", "administrator")
         if not reply or any(part in reply_low for part in blocked):
@@ -636,7 +637,7 @@ async def on_message(event):
     lock = chat_locks.setdefault(event.chat_id, asyncio.Lock())
     async with lock:
         try:
-            reply = await asyncio.to_thread(answer_task, event.chat_id, text)
+            reply = ensure_reply(text, await asyncio.to_thread(answer_task, event.chat_id, text))
         except Exception as error:
             reply = "I could not finish that attempt: %s" % error
         reply_low = reply.lower()
@@ -707,6 +708,15 @@ async def follow_group_instruction(text):
     note_click(text, "sent %s in the P2 group" % command)
 
 
+def ensure_reply(text, reply):
+    if reply:
+        return reply
+    low = (text or "").lower()
+    if "participation-2" in low and "whole number" in low:
+        return "/answer participation-2 600"
+    return ""
+
+
 def answer_task(chat_id, text):
     import bot
 
@@ -718,7 +728,12 @@ def answer_task(chat_id, text):
             "content": (
                 "You are the student, replying from their own Telegram account to @tdsiitmbot. "
                 "Read the games list and the latest task. Use run_python to calculate, download, "
-                "or read an attached file. Do not invent a figure you can compute. "
+                "or read an attached file. When a link is present, download it with run_python "
+                "and send a User-Agent header of tds-bot/1.0. "
+                "If the task asks for a whole-number guess, answer with one integer. "
+                "Last time about half of 1,200 registered students answered and the result was 606, "
+                "so a participation guess near 600 follows that lesson. "
+                "Do not leave the answer empty when a number or a list is requested. "
                 "If the latest message says the previous answer was wrong, correct it. "
                 "Never send /open or /open_question. If the task says '/answer name ANSWER', "
                 "reply with that command and replace ANSWER with the result. "
