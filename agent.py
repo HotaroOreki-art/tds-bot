@@ -38,7 +38,7 @@ def _run_loop():
     loop.run_forever()
 
 
-def schedule(coro, timeout=90):
+def schedule(coro, timeout=25):
     future = asyncio.run_coroutine_threadsafe(coro, loop)
     return future.result(timeout)
 
@@ -89,8 +89,9 @@ def form_body():
         )
     return (
         "<p>%s</p>"
-        "<p>Create the API id and hash at https://my.telegram.org under API development tools. "
-        "The login code arrives in your Telegram app. Type it here, not in chat.</p>"
+        "<p>Create the API id and hash at https://my.telegram.org under API development tools.</p>"
+        "<p><b>The code does not come as an SMS.</b> Open the Telegram app. "
+        "It arrives as a message from Telegram. Type that code on this page, not in chat.</p>"
         "<form method=post>"
         "<input name=api_id placeholder=api_id value='%s'>"
         "<input name=api_hash placeholder=api_hash value='%s'>"
@@ -148,14 +149,26 @@ def web_post(raw_path, raw):
         else:
             state["notice"] = "Unknown action."
     except Exception as error:
-        state["notice"] = "Could not finish that step: %s" % error
+        if type(error).__name__ == "TimeoutError":
+            state["notice"] = (
+                "Telegram did not answer in time, so no code was sent. "
+                "Press Send login code again."
+            )
+        else:
+            state["notice"] = "Could not finish that step: %s" % error
     return page("TDS agent", form_body())
 
 
 async def restore():
     import bot
 
-    bot.packages_ready.wait(180)
+    for _ in range(60):
+        if bot.packages_ready.is_set():
+            break
+        await asyncio.sleep(2)
+    else:
+        state["notice"] = "The server is still installing. Reload this page in a minute."
+        return
     session = os.environ.get("TELEGRAM_SESSION", "").strip()
     api_id = os.environ.get("TELEGRAM_API_ID", "").strip()
     api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
@@ -178,8 +191,15 @@ async def connect_existing(api_id, api_hash, session):
     if client is not None:
         await client.disconnect()
     listening = False
-    client = TelegramClient(StringSession(session), int(api_id), api_hash)
-    await client.connect()
+    client = TelegramClient(
+        StringSession(session),
+        int(api_id),
+        api_hash,
+        timeout=15,
+        connection_retries=2,
+        retry_delay=1,
+    )
+    await asyncio.wait_for(client.connect(), 20)
     if not await client.is_user_authorized():
         raise RuntimeError("Telegram did not accept the saved login")
     me = await client.get_me()
@@ -210,25 +230,40 @@ async def send_code(api_id, api_hash, phone):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
 
-    global client
+    global client, listening
     if not api_id or not api_hash or not phone:
         return "Enter the API id, API hash, and phone number."
+    if not api_id.isdigit():
+        return "API id is the short number, not the long api_hash."
+    phone = phone.replace(" ", "").replace("-", "")
+    if not phone.startswith("+"):
+        return "Phone must start with + and the country code, for example +91."
     import bot
 
-    bot.packages_ready.wait(180)
-    global listening
+    if not bot.packages_ready.is_set():
+        return "The server is still installing. Wait one minute and press Send login code again."
     if client is not None:
         await client.disconnect()
     listening = False
-    client = TelegramClient(StringSession(), int(api_id), api_hash)
-    await client.connect()
-    sent = await client.send_code_request(phone)
+    client = TelegramClient(
+        StringSession(),
+        int(api_id),
+        api_hash,
+        timeout=15,
+        connection_retries=2,
+        retry_delay=1,
+    )
+    await asyncio.wait_for(client.connect(), 20)
+    sent = await asyncio.wait_for(client.send_code_request(phone), 20)
     state["phone"] = phone
     state["api_id"] = str(api_id)
     state["api_hash"] = api_hash
     state["phone_code_hash"] = sent.phone_code_hash
     state["connected"] = False
-    return "Telegram sent a code. Type it on this page and press Sign in."
+    return (
+        "Telegram sent the code inside the Telegram app, as a message from Telegram. "
+        "It is not an SMS. Type that code below and press Sign in."
+    )
 
 
 async def sign_in(code, password):

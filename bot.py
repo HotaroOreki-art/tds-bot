@@ -311,11 +311,14 @@ def solve(chat_id, text):
 def respond(handler, status, content_type, body):
     if isinstance(body, str):
         body = body.encode()
-    handler.send_response(status)
-    handler.send_header("Content-Type", content_type)
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    handler.wfile.write(body)
+    try:
+        handler.send_response(status)
+        handler.send_header("Content-Type", content_type)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+    except Exception:
+        return
 
 
 class Handler(BaseHTTPRequestHandler):
