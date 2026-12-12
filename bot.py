@@ -97,6 +97,7 @@ def install_packages():
                 "requests",
                 "beautifulsoup4",
                 "openpyxl",
+                "telethon",
             ]
         )
     except Exception as error:
@@ -307,9 +308,25 @@ def solve(chat_id, text):
     return reply[:4000]
 
 
+def respond(handler, status, content_type, body):
+    if isinstance(body, str):
+        body = body.encode()
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        import agent
+
         path = self.path.split("?", 1)[0]
+        if path == "/setup" or path.startswith("/setup/"):
+            status, content_type, body = agent.web_get(self.path)
+            respond(self, status, content_type, body)
+            return
         if path == "/run.jsonl":
             with lock:
                 body = ("\n".join(logs) + ("\n" if logs else "")).encode()
@@ -317,11 +334,15 @@ class Handler(BaseHTTPRequestHandler):
         else:
             body = b'{"ok":true}'
             content_type = "application/json"
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        respond(self, 200, content_type, body)
+
+    def do_POST(self):
+        import agent
+
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(min(length, 20000))
+        status, content_type, body = agent.web_post(self.path, raw)
+        respond(self, status, content_type, body)
 
     def log_message(self, format, *args):
         return
@@ -374,7 +395,21 @@ def poll():
             time.sleep(3)
 
 
+def keepalive():
+    url = BASE + "/health"
+    while True:
+        time.sleep(240)
+        try:
+            urllib.request.urlopen(url, timeout=30)
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
+    import agent
+
     threading.Thread(target=install_packages, daemon=True).start()
     threading.Thread(target=poll, daemon=True).start()
+    threading.Thread(target=keepalive, daemon=True).start()
+    agent.start()
     serve()

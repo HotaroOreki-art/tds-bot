@@ -1,0 +1,408 @@
+import asyncio
+import json
+import os
+import threading
+import time
+import urllib.parse
+
+SETUP_TOKEN = os.environ.get("SETUP_TOKEN", "").strip()
+COURSE_BOT = "tdsiitmbot"
+
+loop = None
+client = None
+listening = False
+watched_groups = set()
+chat_history = {}
+chat_locks = {}
+state = {
+    "connected": False,
+    "username": "",
+    "phone": "",
+    "phone_code_hash": "",
+    "api_id": os.environ.get("TELEGRAM_API_ID", "").strip(),
+    "api_hash": os.environ.get("TELEGRAM_API_HASH", "").strip(),
+    "notice": "",
+    "session": "",
+}
+
+
+def start():
+    global loop
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=_run_loop, daemon=True).start()
+
+
+def _run_loop():
+    asyncio.set_event_loop(loop)
+    loop.call_soon(lambda: asyncio.ensure_future(restore()))
+    loop.run_forever()
+
+
+def schedule(coro, timeout=90):
+    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    return future.result(timeout)
+
+
+def page(title, body):
+    html = (
+        "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+        "<title>" + html_escape(title) + "</title>"
+        "<style>body{font-family:sans-serif;max-width:34rem;margin:2rem auto;padding:0 1rem}"
+        "input,button,textarea{font:inherit;width:100%;margin:.4rem 0;padding:.5rem}"
+        "button{width:auto}</style><h1>" + html_escape(title) + "</h1>" + body
+    )
+    return 200, "text/html; charset=utf-8", html
+
+
+def denied():
+    return 404, "text/plain; charset=utf-8", "Not found"
+
+
+def allowed(path):
+    if not SETUP_TOKEN:
+        return False
+    clean = path.split("?", 1)[0].rstrip("/")
+    return clean == "/setup/" + SETUP_TOKEN
+
+
+def web_get(raw_path):
+    if not allowed(raw_path):
+        return denied()
+    return page("TDS agent", form_body())
+
+
+def form_body():
+    status = "Connected as @%s." % state["username"] if state["connected"] else "Not connected yet."
+    session_box = ""
+    if state["session"]:
+        session_box = (
+            "<h2>Keep this login after a restart</h2>"
+            "<p>On Render, open the tds-bot service, then Environment. "
+            "Set these three variables and save. Do not paste them into the Cursor chat.</p>"
+            "<label>TELEGRAM_API_ID</label><textarea readonly>%s</textarea>"
+            "<label>TELEGRAM_API_HASH</label><textarea readonly>%s</textarea>"
+            "<label>TELEGRAM_SESSION</label><textarea readonly>%s</textarea>"
+        ) % (
+            html_escape(state["api_id"]),
+            html_escape(state["api_hash"]),
+            html_escape(state["session"]),
+        )
+    return (
+        "<p>%s</p>"
+        "<p>Create the API id and hash at https://my.telegram.org under API development tools. "
+        "The login code arrives in your Telegram app. Type it here, not in chat.</p>"
+        "<form method=post>"
+        "<input name=api_id placeholder=api_id value='%s'>"
+        "<input name=api_hash placeholder=api_hash value='%s'>"
+        "<input name=phone placeholder='phone with country code, +91...' value='%s'>"
+        "<button name=action value=send_code>Send login code</button>"
+        "<input name=code placeholder='code from Telegram'>"
+        "<input name=password type=password placeholder='cloud password, only if Telegram asks'>"
+        "<button name=action value=sign_in>Sign in</button>"
+        "</form>"
+        "<form method=post><button name=action value=test>Send /notifications on and /test_agent</button></form>"
+        "<p>%s</p>%s"
+    ) % (
+        html_escape(status),
+        html_escape(state["api_id"]),
+        html_escape(state["api_hash"]),
+        html_escape(state["phone"]),
+        html_escape(state["notice"]),
+        session_box,
+    )
+
+
+def html_escape(value):
+    return (
+        str(value or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def web_post(raw_path, raw):
+    if not allowed(raw_path):
+        return denied()
+    fields = urllib.parse.parse_qs(raw.decode(errors="replace"), keep_blank_values=True)
+    action = (fields.get("action") or [""])[0]
+    try:
+        if action == "send_code":
+            state["notice"] = schedule(
+                send_code(
+                    (fields.get("api_id") or [""])[0].strip(),
+                    (fields.get("api_hash") or [""])[0].strip(),
+                    (fields.get("phone") or [""])[0].strip(),
+                )
+            )
+        elif action == "sign_in":
+            state["notice"] = schedule(
+                sign_in(
+                    (fields.get("code") or [""])[0].strip(),
+                    (fields.get("password") or [""])[0],
+                )
+            )
+        elif action == "test":
+            state["notice"] = schedule(send_test())
+        else:
+            state["notice"] = "Unknown action."
+    except Exception as error:
+        state["notice"] = "Could not finish that step: %s" % error
+    return page("TDS agent", form_body())
+
+
+async def restore():
+    import bot
+
+    bot.packages_ready.wait(180)
+    session = os.environ.get("TELEGRAM_SESSION", "").strip()
+    api_id = os.environ.get("TELEGRAM_API_ID", "").strip()
+    api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
+    if not (session and api_id and api_hash):
+        state["notice"] = "Sign in on this page. The agent stays up after that."
+        return
+    try:
+        await connect_existing(api_id, api_hash, session)
+        await announce()
+        state["notice"] = "Restored the saved login and turned notifications on."
+    except Exception as error:
+        state["notice"] = "Saved login did not connect: %s" % error
+
+
+async def connect_existing(api_id, api_hash, session):
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    global client, listening
+    if client is not None:
+        await client.disconnect()
+    listening = False
+    client = TelegramClient(StringSession(session), int(api_id), api_hash)
+    await client.connect()
+    if not await client.is_user_authorized():
+        raise RuntimeError("Telegram did not accept the saved login")
+    me = await client.get_me()
+    state["connected"] = True
+    state["username"] = me.username or me.first_name or ""
+    state["api_id"] = str(api_id)
+    state["api_hash"] = api_hash
+    state["session"] = client.session.save()
+    arm_listener()
+    await refresh_groups()
+
+
+def arm_listener():
+    global listening
+    if listening or client is None:
+        return
+    client.add_event_handler(on_message, incoming_event())
+    listening = True
+
+
+def incoming_event():
+    from telethon import events
+
+    return events.NewMessage(incoming=True)
+
+
+async def send_code(api_id, api_hash, phone):
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    global client
+    if not api_id or not api_hash or not phone:
+        return "Enter the API id, API hash, and phone number."
+    import bot
+
+    bot.packages_ready.wait(180)
+    global listening
+    if client is not None:
+        await client.disconnect()
+    listening = False
+    client = TelegramClient(StringSession(), int(api_id), api_hash)
+    await client.connect()
+    sent = await client.send_code_request(phone)
+    state["phone"] = phone
+    state["api_id"] = str(api_id)
+    state["api_hash"] = api_hash
+    state["phone_code_hash"] = sent.phone_code_hash
+    state["connected"] = False
+    return "Telegram sent a code. Type it on this page and press Sign in."
+
+
+async def sign_in(code, password):
+    from telethon.errors import SessionPasswordNeededError
+
+    if client is None or not state["phone_code_hash"]:
+        return "Send the login code first."
+    if not code and not password:
+        return "Type the code from Telegram."
+    try:
+        if code:
+            await client.sign_in(state["phone"], code, phone_code_hash=state["phone_code_hash"])
+        elif password:
+            await client.sign_in(password=password)
+    except SessionPasswordNeededError:
+        if not password:
+            return "This account has a cloud password. Type it on this page and press Sign in again."
+        await client.sign_in(password=password)
+    me = await client.get_me()
+    state["connected"] = True
+    state["username"] = me.username or me.first_name or ""
+    state["session"] = client.session.save()
+    arm_listener()
+    await refresh_groups()
+    await send_test()
+    return "Signed in as @%s. Notifications are on, and /test_agent was sent." % state["username"]
+
+
+async def announce():
+    if client is None:
+        return
+    await client.send_message(COURSE_BOT, "/notifications on")
+
+
+async def send_test():
+    if client is None or not state["connected"]:
+        return "Sign in first."
+    await client.send_message(COURSE_BOT, "/notifications on")
+    await asyncio.sleep(1)
+    await client.send_message(COURSE_BOT, "/test_agent")
+    return "Sent /notifications on and /test_agent to @tdsiitmbot."
+
+
+async def refresh_groups():
+    async for dialog in client.iter_dialogs():
+        if not (dialog.is_group or dialog.is_channel):
+            continue
+        name = (dialog.name or "").lower()
+        if any(part in name for part in ("p2", "project 2", "project2", "tds")):
+            watched_groups.add(dialog.id)
+
+
+async def on_message(event):
+    if event.out:
+        return
+    sender = await event.get_sender()
+    username = (getattr(sender, "username", None) or "").lower()
+    from_course = username == COURSE_BOT
+    if event.is_private and not from_course:
+        return
+    if not event.is_private and not from_course:
+        return
+    if not event.is_private:
+        watched_groups.add(event.chat_id)
+    text = event.raw_text or ""
+    if event.message.file:
+        size = getattr(event.message.file, "size", 0) or 0
+        if size > 20000000:
+            text += "\nAttached file is too large to download."
+        else:
+            path = await event.download_media(file="/tmp")
+            if path:
+                text += "\nAttached file saved at %s" % path
+    text = text.strip()
+    if not text:
+        return
+    lock = chat_locks.setdefault(event.chat_id, asyncio.Lock())
+    async with lock:
+        try:
+            reply = await asyncio.to_thread(answer_task, event.chat_id, text)
+        except Exception as error:
+            reply = "I could not finish that attempt: %s" % error
+        if reply:
+            await event.respond(reply[:4000])
+
+
+def answer_task(chat_id, text):
+    import bot
+
+    bot.packages_ready.wait(120)
+    history = list(chat_history.get(chat_id, []))
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are the student, replying from their own Telegram account to @tdsiitmbot. "
+                "Tasks also arrive in the Project 2 group. Use run_python to calculate, download, "
+                "or read an attached file. Do not invent a figure you can compute. "
+                "If the latest message says the previous answer was wrong, correct it. "
+                "Call the json tool exactly once with the exact Telegram reply in answer. "
+                "Match any format the task demands and add nothing around it."
+            ),
+        }
+    ]
+    messages.extend(history)
+    messages.append({"role": "user", "content": text})
+    final = ""
+    for step in range(4):
+        data = bot.groq(messages, step < 3)
+        message = data["choices"][0]["message"]
+        calls = message.get("tool_calls") or []
+        if calls and step < 3:
+            finished = None
+            python_calls = []
+            for call in calls:
+                function = call.get("function") or {}
+                name = function.get("name") or ""
+                try:
+                    args = json.loads(function.get("arguments") or "{}")
+                except Exception:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                if name == "json" or ("answer" in args and "code" not in args):
+                    finished = args
+                else:
+                    python_calls.append((call, function, args))
+            if finished is not None and not python_calls:
+                final = json.dumps(finished)
+                break
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": message.get("content") or "",
+                    "tool_calls": calls,
+                }
+            )
+            for call, function, args in python_calls:
+                output = bot.run_python((args.get("code") or "")[:20000])
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.get("id"),
+                        "name": function.get("name") or "run_python",
+                        "content": output,
+                    }
+                )
+            if finished is not None:
+                final = json.dumps(finished)
+                break
+            continue
+        final = message.get("content") or ""
+        break
+    if not final:
+        data = bot.groq(
+            messages + [{"role": "user", "content": "Call the json tool now with the reply."}],
+            True,
+        )
+        final = data["choices"][0]["message"].get("content") or ""
+    parsed = bot.extract_json(final)
+    reply = parsed.get("answer", final)
+    if not isinstance(reply, str):
+        reply = json.dumps(reply, ensure_ascii=False)
+    saved = chat_history.setdefault(chat_id, [])
+    saved.append({"role": "user", "content": text[:4000]})
+    saved.append({"role": "assistant", "content": reply[:4000]})
+    del saved[:-12]
+    bot.append_log(
+        {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "chat_id": chat_id,
+            "question": text[:2000],
+            "reply": reply[:2000],
+            "source": "tdsiitmbot",
+        }
+    )
+    return reply.strip()[:4000]
