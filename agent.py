@@ -213,6 +213,7 @@ async def connect_existing(api_id, api_hash, session):
     state["session"] = client.session.save()
     arm_listener()
     await refresh_groups()
+    await solve_pending()
     await press_existing_buttons()
     await create_p2_group()
 
@@ -352,6 +353,22 @@ finished_games = set()
 answer_attempts = {}
 
 
+def full_text(message):
+    text = message.raw_text or ""
+    urls = []
+    for entity in message.entities or []:
+        url = getattr(entity, "url", None)
+        if url and url not in urls:
+            urls.append(url)
+    preview = getattr(message, "web_preview", None)
+    preview_url = getattr(preview, "url", None) if preview else None
+    if preview_url and preview_url not in urls:
+        urls.append(preview_url)
+    if urls:
+        text += "\nLinks:\n" + "\n".join(urls)
+    return text
+
+
 def button_labels(message):
     labels = []
     for row in message.buttons or []:
@@ -484,6 +501,49 @@ async def find_and_open_next():
         note_click("games", "finished clicking the games that were listed")
 
 
+async def solve_pending():
+    if client is None:
+        return
+    async for message in client.iter_messages(COURSE_BOT, limit=8):
+        if message.out:
+            continue
+        text = full_text(message)
+        low = text.lower()
+        if "reply to this message" not in low and "/answer " not in low:
+            continue
+        already = False
+        async for newer in client.iter_messages(COURSE_BOT, min_id=message.id, limit=6):
+            if newer.out:
+                already = True
+                break
+        if already:
+            if "attendance" in low:
+                finished_games.add("open attendance")
+            continue
+        if message.file and (getattr(message.file, "size", 0) or 0) <= 20000000:
+            path = await message.download_media(file="/tmp")
+            if path:
+                text += "\nAttached file saved at %s" % path
+        reply = await asyncio.to_thread(answer_task, message.chat_id, text)
+        reply_low = (reply or "").lower()
+        blocked = ("i'm sorry", "i can’t", "i can't", "i have created", "administrator")
+        if not reply or any(part in reply_low for part in blocked):
+            note_click(text[:400], "no answer yet")
+            return
+        if "reply to this message" in low:
+            await message.reply(reply[:4000])
+        else:
+            await message.respond(reply[:4000])
+        if "attendance" in low:
+            finished_games.add("open attendance")
+        elif "guess" in low or "participation" in low:
+            finished_games.add("open participation guess 2")
+        elif "split" in low:
+            finished_games.add("open split the marks")
+        note_click(text[:400], "answered pending question")
+        return
+
+
 async def press_existing_buttons():
     if client is None:
         return
@@ -519,7 +579,7 @@ async def on_message(event):
         return
     if not event.is_private:
         watched_groups.add(event.chat_id)
-    text = event.raw_text or ""
+    text = full_text(event.message)
     low = " ".join(text.lower().split())
     labels = button_labels(event.message)
     if open_labels(labels) and not (current_game and "total marks" not in low):
@@ -581,8 +641,11 @@ async def on_message(event):
             reply = "I could not finish that attempt: %s" % error
         reply_low = reply.lower()
         blocked = ("i'm sorry", "i can’t", "i can't", "i have created", "administrator", "/join")
-        if reply and not reply.startswith("/") and not any(part in reply_low for part in blocked):
-            await event.respond(reply[:4000])
+        if reply and (not reply.startswith("/") or reply.lower().startswith("/answer")) and not any(part in reply_low for part in blocked):
+            if "reply to this message" in low:
+                await event.reply(reply[:4000])
+            else:
+                await event.respond(reply[:4000])
             answer_attempts[current_game] = answer_attempts.get(current_game, 0) + 1
             if answer_attempts[current_game] >= 3:
                 finished_games.add((current_game or "").lower())
@@ -657,7 +720,9 @@ def answer_task(chat_id, text):
                 "Read the games list and the latest task. Use run_python to calculate, download, "
                 "or read an attached file. Do not invent a figure you can compute. "
                 "If the latest message says the previous answer was wrong, correct it. "
-                "Never send /open, /open_question, or any command the task did not ask for. "
+                "Never send /open or /open_question. If the task says '/answer name ANSWER', "
+                "reply with that command and replace ANSWER with the result. "
+                "Download every link and every attached file with run_python before answering. "
                 "Never claim that a group was created or that someone joined. "
                 "A mark split must look like '0.5 reason' and stay under 200 characters. "
                 "Call the json tool exactly once with the exact Telegram reply in answer. "
