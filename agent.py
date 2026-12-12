@@ -373,7 +373,10 @@ def should_answer(text):
         "i don’t recognize that command",
         "open a question from games before sending an answer",
         "correct. your agent can receive a task",
+        "correct. your human can keep sleeping",
     )
+    if low.startswith("correct.") or low.startswith("correct "):
+        return False
     return not any(part in low for part in ignored)
 
 
@@ -566,8 +569,7 @@ async def stay_awake():
 
 async def already_replied(message):
     async for newer in client.iter_messages(message.chat_id, min_id=message.id, limit=8):
-        reply_to = getattr(getattr(newer, "reply_to", None), "reply_to_msg_id", None)
-        if newer.out and reply_to == message.id:
+        if newer.out:
             return True
     return False
 
@@ -580,10 +582,7 @@ async def answer_and_send(message, text):
     if state.get("paused") or not (can_send(text, reply) and "/join" not in reply.lower()):
         note_click(text[:400], "read the new message and could not solve it yet")
         return False
-    if "reply to this message" in low:
-        await message.reply(reply[:4000])
-    else:
-        await message.respond(reply[:4000])
+    await message.reply(reply[:4000])
     note_click(text[:400], "answered a new message")
     return True
 
